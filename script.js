@@ -1964,6 +1964,16 @@
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, data);
     return t;
   }
+  function makeHalfFloatTex(gl, w, h) {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    return t;
+  }
   function makeRgba8Tex(gl, w, h, data = null) {
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, t);
@@ -1989,13 +1999,21 @@
         powerPreference: "high-performance",
       });
       if (!gl) throw new Error("WebGL 2 is not supported in this browser.");
-      if (!gl.getExtension("EXT_color_buffer_float")) {
-        throw new Error("EXT_color_buffer_float is not available.");
-      }
-      if (!gl.getExtension("EXT_float_blend")) {
-        throw new Error("EXT_float_blend is not available.");
-      }
+      const hasFloatRT = Boolean(gl.getExtension("EXT_color_buffer_float"));
+      const hasHalfFloatRT = hasFloatRT || Boolean(gl.getExtension("EXT_color_buffer_half_float"));
+      const hasFloatBlend = hasFloatRT && Boolean(gl.getExtension("EXT_float_blend"));
+
       this.gl = gl;
+      this.hasFloatRT = hasFloatRT;
+      this.hasHalfFloatRT = hasHalfFloatRT;
+      this.accumMode = hasFloatBlend ? "f32" : hasHalfFloatRT ? "f16" : "u8";
+      this.accumScale = this.accumMode === "f32" ? 1.0 : 1.0 / 256.0;
+      this.accumInvScale = this.accumMode === "f32" ? 1.0 : 256.0;
+      this.nearPacked = !hasFloatRT;
+      this.ppMode = hasFloatRT ? "f32" : hasHalfFloatRT ? "f16" : "u8";
+      this.ppScale = this.ppMode === "u8" ? 1.0 / 255.0 : 1.0;
+      this.ppInvScale = this.ppMode === "u8" ? 255.0 : 1.0;
+
       this.atlas = buildGlyphAtlas(charSize, scene.cellW, scene.cellH);
       this.detail = 1.0;
 
@@ -2009,6 +2027,20 @@
       this.bloomArr = new Float64Array(scene.lilies.count);
     }
 
+    _makeAccumTex(w, h) {
+      const gl = this.gl;
+      if (this.accumMode === "f32") return makeFloatTex(gl, w, h, null);
+      if (this.accumMode === "f16") return makeHalfFloatTex(gl, w, h);
+      return makeRgba8Tex(gl, w, h, null);
+    }
+
+    _makePpColTex(w, h) {
+      const gl = this.gl;
+      if (this.ppMode === "f32") return makeFloatTex(gl, w, h, null);
+      if (this.ppMode === "f16") return makeHalfFloatTex(gl, w, h);
+      return makeRgba8Tex(gl, w, h, null);
+    }
+
     _initTexturesAndFbos() {
       const gl = this.gl;
       const { cols, rows, chunks, lilies } = this.scene;
@@ -2016,14 +2048,16 @@
       this.chunkTexW = Math.max(1024, Math.ceil(chunks.length / 64) * 64);
       this.chunkTex = makeFloatTex(gl, this.chunkTexW, 1, null);
       this.curvesTex = makeFloatTex(gl, LILY_STEPS + 1, lilies.count * 2, null);
-      this.dummyFloatTex = makeFloatTex(gl, 1, 1, new Float32Array([99, 0, 0, 0]));
+      this.dummyNearTex = this.nearPacked
+        ? makeRgba8Tex(gl, 1, 1, new Uint8Array([255, 255, 0, 0]))
+        : makeFloatTex(gl, 1, 1, new Float32Array([99, 0, 0, 0]));
 
       // Atlas textures
       this.atlasTex = makeRgba8Tex(gl, this.atlas.atlasW, this.atlas.atlasH, this.atlas.data);
       this.tokTex = makeRgba8Tex(gl, this.atlas.maxTokLen, this.atlas.tokCount, this.atlas.tokData);
 
-      // Pass 1 FBO: Depth24 + RGBA32F (nearDepth, nearMaterial, 0, 1)
-      this.nearTex = makeFloatTex(gl, cols, rows, null);
+      // Pass 1 FBO: Depth24 + (RGBA32F or packed 16-bit RGBA8)
+      this.nearTex = this.nearPacked ? makeRgba8Tex(gl, cols, rows, null) : makeFloatTex(gl, cols, rows, null);
       this.nearRb = gl.createRenderbuffer();
       gl.bindRenderbuffer(gl.RENDERBUFFER, this.nearRb);
       gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, cols, rows);
@@ -2032,11 +2066,34 @@
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.nearTex, 0);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.nearRb);
 
-      // Pass 2 FBO: additive RGBA32F (sumR, sumG, sumB, count)
-      this.accumTex = makeFloatTex(gl, cols, rows, null);
+      // Pass 2 FBO: additive (RGBA32F, RGBA16F fallback, or depth-tested RGBA8 fallback)
+      this.accumTex = this._makeAccumTex(cols, rows);
       this.accumFbo = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.accumFbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.accumTex, 0);
+      if (this.accumMode === "u8") {
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.nearRb);
+      }
+      // Verify framebuffer completeness; degrade f32 -> f16 -> u8 if driver rejects
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        if (this.accumMode === "f32") {
+          gl.deleteTexture(this.accumTex);
+          this.accumMode = "f16";
+          this.accumScale = 1.0 / 256.0;
+          this.accumInvScale = 256.0;
+          this.accumTex = makeHalfFloatTex(gl, cols, rows);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.accumTex, 0);
+        }
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+          gl.deleteTexture(this.accumTex);
+          this.accumMode = "u8";
+          this.accumScale = 1.0 / 255.0;
+          this.accumInvScale = 255.0;
+          this.accumTex = makeRgba8Tex(gl, cols, rows, null);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.accumTex, 0);
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.nearRb);
+        }
+      }
 
       // Pass 2b FBO: MAX sparkle RGBA8
       this.sparkleTex = makeRgba8Tex(gl, cols, rows, null);
@@ -2044,8 +2101,8 @@
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.sparkleFbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.sparkleTex, 0);
 
-      // Pass 3 Ping-Pong FBOs: RGBA32F (r, g, b, near) + RGBA8 (mat, nonBlank, 0, 1)
-      this.ppColTex = [makeFloatTex(gl, cols, rows, null), makeFloatTex(gl, cols, rows, null)];
+      // Pass 3 Ping-Pong FBOs: (r, g, b, near) + RGBA8 (mat, nonBlank, 0, 1)
+      this.ppColTex = [this._makePpColTex(cols, rows), this._makePpColTex(cols, rows)];
       this.ppMatTex = [makeRgba8Tex(gl, cols, rows, null), makeRgba8Tex(gl, cols, rows, null)];
       this.ppFbo = [0, 1].map((i) => {
         const fbo = gl.createFramebuffer();
@@ -2078,6 +2135,8 @@
         uniform float uIntroGlow;
         uniform float uCamDist;
         uniform float uEps;
+        uniform float uAccumScale;
+        uniform int uNearPacked;
         uniform int uPass; // 0 = depth, 1 = shade accum, 2 = sparkle max
 
         uniform sampler2D uChunkTex;
@@ -2145,18 +2204,29 @@
           if (uPass == 0) {
             float ndcZ = (depth / 64.0) * 2.0 - 1.0;
             gl_Position = vec4(((float(col) + 0.5) / uGrid.x) * 2.0 - 1.0, ((float(row) + 0.5) / uGrid.y) * 2.0 - 1.0, ndcZ, 1.0);
-            outRgb = vec3(depth, float(mat), 0.0);
+            if (uNearPacked != 0) {
+              float q = floor(clamp(depth / 64.0, 0.0, 1.0) * 65535.0 + 0.5);
+              float hi = floor(q / 256.0) / 255.0;
+              float lo = mod(q, 256.0) / 255.0;
+              outRgb = vec3(hi, lo, float(mat) / 255.0);
+            } else {
+              outRgb = vec3(depth, float(mat), 0.0);
+            }
             outAlpha = 1.0;
           } else {
-            float nearD = texelFetch(uNearTex, ivec2(col, row), 0).x;
-            if (depth > nearD + uEps) {
+            vec4 nd = texelFetch(uNearTex, ivec2(col, row), 0);
+            float nearD = uNearPacked != 0
+              ? (nd.x * 255.0 * 256.0 + nd.y * 255.0) * (64.0 / 65535.0)
+              : nd.x;
+            if (nd.w < 0.5 || depth > nearD + uEps) {
               gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
               outRgb = vec3(0.0); outAlpha = 0.0;
               return;
             }
-            gl_Position = vec4(((float(col) + 0.5) / uGrid.x) * 2.0 - 1.0, ((float(row) + 0.5) / uGrid.y) * 2.0 - 1.0, 0.0, 1.0);
+            float zVal = (uPass == 1 && uAccumScale < 0.004) ? ((depth / 64.0) * 2.0 - 1.0) : 0.0;
+            gl_Position = vec4(((float(col) + 0.5) / uGrid.x) * 2.0 - 1.0, ((float(row) + 0.5) / uGrid.y) * 2.0 - 1.0, zVal, 1.0);
             if (uPass == 1) {
-              outRgb = shadePoint(pos, nrm, baseCol, mat, arrive);
+              outRgb = shadePoint(pos, nrm, baseCol, mat, arrive) * uAccumScale;
               outAlpha = 1.0;
             } else {
               float g = dewGlint(pos, nrm, mat);
@@ -2318,32 +2388,45 @@
         uniform sampler2D uAccumTex;
         uniform sampler2D uSparkleTex;
         uniform ivec2 uGrid;
+        uniform float uAccumInvScale;
+        uniform float uPpScale;
+        uniform int uNearPacked;
+        uniform int uAccumU8;
         layout(location = 0) out vec4 outColNear;
         layout(location = 1) out vec4 outMat;
+        float readNearDepth(ivec2 q) {
+          if (q.x < 0 || q.y < 0 || q.x >= uGrid.x || q.y >= uGrid.y) return 99.0;
+          vec4 nd = texelFetch(uNearTex, q, 0);
+          if (nd.w < 0.5) return 99.0;
+          return uNearPacked != 0
+            ? (nd.x * 255.0 * 256.0 + nd.y * 255.0) * (64.0 / 65535.0)
+            : nd.x;
+        }
         void main() {
           ivec2 p = ivec2(gl_FragCoord.xy);
           vec4 nd = texelFetch(uNearTex, p, 0);
-          float nearD = nd.w > 0.5 ? nd.x : 99.0;
-          int mat = nd.w > 0.5 ? int(nd.y + 0.5) : 0;
+          float nearD = readNearDepth(p);
+          int mat = 0;
+          if (nd.w > 0.5) {
+            mat = uNearPacked != 0 ? int(nd.z * 255.0 + 0.5) : int(nd.y + 0.5);
+          }
           vec4 ac = texelFetch(uAccumTex, p, 0);
-          float cnt = max(ac.w, 1.0);
-          vec3 col = ac.rgb / cnt;
+          vec3 col = uAccumU8 != 0
+            ? (ac.rgb * uAccumInvScale)
+            : (ac.rgb * uAccumInvScale) / max(ac.w, 1.0);
           // _contact: padded with 99.0
-          float nUp    = (p.y + 1 < uGrid.y) ? texelFetch(uNearTex, p + ivec2(0, 1), 0).x : 99.0;
-          float nDown  = (p.y - 1 >= 0)      ? texelFetch(uNearTex, p + ivec2(0, -1), 0).x : 99.0;
-          float nLeft  = (p.x - 1 >= 0)      ? texelFetch(uNearTex, p + ivec2(-1, 0), 0).x : 99.0;
-          float nRight = (p.x + 1 < uGrid.x) ? texelFetch(uNearTex, p + ivec2(1, 0), 0).x : 99.0;
-          if (p.y + 1 < uGrid.y && texelFetch(uNearTex, p + ivec2(0, 1), 0).w < 0.5) nUp = 99.0;
-          if (p.y - 1 >= 0 && texelFetch(uNearTex, p + ivec2(0, -1), 0).w < 0.5) nDown = 99.0;
-          if (p.x - 1 >= 0 && texelFetch(uNearTex, p + ivec2(-1, 0), 0).w < 0.5) nLeft = 99.0;
-          if (p.x + 1 < uGrid.x && texelFetch(uNearTex, p + ivec2(1, 0), 0).w < 0.5) nRight = 99.0;
+          float nUp    = readNearDepth(p + ivec2(0, 1));
+          float nDown  = readNearDepth(p + ivec2(0, -1));
+          float nLeft  = readNearDepth(p + ivec2(-1, 0));
+          float nRight = readNearDepth(p + ivec2(1, 0));
           float closest = min(min(nUp, nDown), min(nLeft, nRight));
           float contact = 1.0 - ${OUTLINE.toFixed(2)} * smoothstep(0.10, 0.50, nearD - closest);
           col = col * contact * ${BRIGHTNESS.toFixed(2)};
           float sp = texelFetch(uSparkleTex, p, 0).x;
           if (sp > 0.45) mat = ${DEW_M};
           col = col + (vec3(255.0) - col) * min(sp, 1.0);
-          outColNear = vec4(col, nearD);
+          float outA = uPpScale < 0.5 ? clamp(nearD / 99.0, 0.0, 1.0) : nearD;
+          outColNear = vec4(col * uPpScale, outA);
           outMat = vec4(float(mat) / 255.0, 0.0, 0.0, 1.0);
         }
       `);
@@ -2357,6 +2440,8 @@
         uniform ivec2 uGrid;
         uniform ivec2 uDir; // (1,0) for axis=1, (0,1) for axis=0
         uniform float uFinalClose; // >= 0 triggers fade + nonBlank flag in mat.g
+        uniform float uPpInvScale;
+        uniform int uPpU8;
         layout(location = 0) out vec4 outColNear;
         layout(location = 1) out vec4 outMat;
         void main() {
@@ -2366,14 +2451,16 @@
           vec4 cur = texelFetch(uColNearTex, p, 0);
           vec4 bef = texelFetch(uColNearTex, pb, 0);
           vec4 aft = texelFetch(uColNearTex, pa, 0);
-          vec3 col = cur.rgb;
+          vec3 col = cur.rgb * uPpInvScale;
           float nearD = cur.w;
           float matVal = texelFetch(uMatTex, p, 0).x;
-          float mx = max(bef.w, aft.w);
-          if (nearD > mx + 0.09 && abs(bef.w - aft.w) < 0.16 && mx < 99.0) {
-            col = 0.5 * (bef.rgb + aft.rgb);
-            matVal = texelFetch(uMatTex, pb, 0).x;
-            nearD = mx;
+          if (uPpU8 == 0) {
+            float mx = max(bef.w, aft.w);
+            if (nearD > mx + 0.09 && abs(bef.w - aft.w) < 0.16 && mx < 99.0) {
+              col = 0.5 * (bef.rgb + aft.rgb) * uPpInvScale;
+              matVal = texelFetch(uMatTex, pb, 0).x;
+              nearD = mx;
+            }
           }
           float nonBlank = 0.0;
           if (uFinalClose >= 0.0) {
@@ -2384,7 +2471,7 @@
             int matI = int(matVal * 255.0 + 0.5);
             if (matI > 0 && lum >= 6.0) nonBlank = 1.0;
           }
-          outColNear = vec4(col, nearD);
+          outColNear = vec4(col / uPpInvScale, nearD);
           outMat = vec4(matVal, nonBlank, 0.0, 1.0);
         }
       `);
@@ -2401,6 +2488,7 @@
         uniform ivec2 uCell;
         uniform ivec2 uGrid;
         uniform int uBlank;
+        uniform float uPpInvScale;
         out vec4 fragColor;
         void main() {
           int px = int(gl_FragCoord.x);
@@ -2409,7 +2497,7 @@
           int row = py / uCell.y;
           int gx = px - col * uCell.x;
           int gy = py - row * uCell.y;
-          vec3 colRGB = texelFetch(uColNearTex, ivec2(col, row), 0).rgb;
+          vec3 colRGB = texelFetch(uColNearTex, ivec2(col, row), 0).rgb * uPpInvScale;
           int mat = int(texelFetch(uMatTex, ivec2(col, row), 0).x * 255.0 + 0.5);
           float lum = dot(colRGB, vec3(0.30, 0.59, 0.11));
           int ch = uBlank;
@@ -2611,7 +2699,7 @@
       };
       const commonNames = [
         "uTurn", "uView", "uPan", "uCenter", "uGrid", "uFocal", "uZoom",
-        "uT", "uForming", "uIntroGlow", "uCamDist", "uEps", "uPass",
+        "uT", "uForming", "uIntroGlow", "uCamDist", "uEps", "uAccumScale", "uNearPacked", "uPass",
         "uChunkTex", "uCurvesTex", "uNearTex",
         "uLilyOrigin", "uLilyFrame0", "uLilySize", "uLilyBloom",
         "uKeyLight", "uRimLight", "uAmbient", "uShine", "uPetalShadow",
@@ -2620,9 +2708,9 @@
       cacheProg(this.progPetal, commonNames);
       cacheProg(this.progStamen, commonNames);
       cacheProg(this.progFly, commonNames.concat(["uCosFlap", "uSinFlap", "uFlyFrame", "uFlyWhere"]));
-      cacheProg(this.progResolve, ["uNearTex", "uAccumTex", "uSparkleTex", "uGrid"]);
-      cacheProg(this.progCloseGap, ["uColNearTex", "uMatTex", "uGrid", "uDir", "uFinalClose"]);
-      cacheProg(this.progCompose, ["uColNearTex", "uMatTex", "uAtlasTex", "uTokTex", "uSize", "uCell", "uGrid", "uBlank"]);
+      cacheProg(this.progResolve, ["uNearTex", "uAccumTex", "uSparkleTex", "uGrid", "uAccumInvScale", "uPpScale", "uNearPacked", "uAccumU8"]);
+      cacheProg(this.progCloseGap, ["uColNearTex", "uMatTex", "uGrid", "uDir", "uFinalClose", "uPpInvScale", "uPpU8"]);
+      cacheProg(this.progCompose, ["uColNearTex", "uMatTex", "uAtlasTex", "uTokTex", "uSize", "uCell", "uGrid", "uBlank", "uPpInvScale"]);
       cacheProg(this.progDots, [
         "uT", "uDot", "uSize", "uCenter", "uPan", "uFocal", "uZoom", "uCamDist",
         "uTurn", "uCurvesTex", "uLilyOrigin", "uLilyFrame0", "uLilySize", "uLilyBloom",
@@ -2645,13 +2733,15 @@
       gl.uniform1f(loc.uIntroGlow, INTRO_GLOW);
       gl.uniform1f(loc.uCamDist, CAMERA_DISTANCE);
       gl.uniform1f(loc.uEps, 0.040 / Math.sqrt(u.zoom));
+      gl.uniform1f(loc.uAccumScale, this.accumScale);
+      gl.uniform1i(loc.uNearPacked, this.nearPacked ? 1 : 0);
       gl.uniform1i(loc.uPass, pass);
 
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.chunkTex);
       gl.uniform1i(loc.uChunkTex, 0);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.curvesTex);
       gl.uniform1i(loc.uCurvesTex, 1);
-      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, pass === 0 ? this.dummyFloatTex : this.nearTex);
+      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, pass === 0 ? this.dummyNearTex : this.nearTex);
       gl.uniform1i(loc.uNearTex, 2);
 
       gl.uniform3fv(loc.uLilyOrigin, u.lilyOrigins);
@@ -2847,23 +2937,35 @@
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LESS);
       gl.depthMask(true);
-      gl.clearColor(99.0, 0.0, 0.0, 0.0);
+      gl.clearColor(this.nearPacked ? 1.0 : 99.0, this.nearPacked ? 1.0 : 0.0, 0.0, 0.0);
       gl.clearDepth(1.0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       drawAllGeometry(0);
 
-      // ---- Pass 2: Shade accumulation (additive RGBA32F) ----
+      // ---- Pass 2: Shade accumulation (additive RGBA32F/RGBA16F, or depth-tested RGBA8 fallback) ----
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.accumFbo);
-      gl.disable(gl.DEPTH_TEST);
-      gl.enable(gl.BLEND);
-      gl.blendEquation(gl.FUNC_ADD);
-      gl.blendFunc(gl.ONE, gl.ONE);
-      gl.clearColor(0.0, 0.0, 0.0, 0.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (this.accumMode === "u8") {
+        gl.disable(gl.BLEND);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LESS);
+        gl.depthMask(true);
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+        gl.clearDepth(1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      } else {
+        gl.disable(gl.DEPTH_TEST);
+        gl.enable(gl.BLEND);
+        gl.blendEquation(gl.FUNC_ADD);
+        gl.blendFunc(gl.ONE, gl.ONE);
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
       drawAllGeometry(1);
 
       // ---- Pass 2b: Dew sparkle (MAX RGBA8) ----
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.sparkleFbo);
+      gl.disable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
       gl.blendEquation(gl.MAX);
       gl.blendFunc(gl.ONE, gl.ONE);
       gl.clearColor(0.0, 0.0, 0.0, 0.0);
@@ -2882,6 +2984,10 @@
       gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.sparkleTex);
       gl.uniform1i(rl.uSparkleTex, 2);
       gl.uniform2i(rl.uGrid, cols, rows);
+      gl.uniform1f(rl.uAccumInvScale, this.accumInvScale);
+      gl.uniform1f(rl.uPpScale, this.ppScale);
+      gl.uniform1i(rl.uNearPacked, this.nearPacked ? 1 : 0);
+      gl.uniform1i(rl.uAccumU8, this.accumMode === "u8" ? 1 : 0);
       gl.bindVertexArray(this.vaoQuad);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
@@ -2896,6 +3002,8 @@
       gl.useProgram(this.progCloseGap);
       const cl = this.uCache.get(this.progCloseGap);
       gl.uniform2i(cl.uGrid, cols, rows);
+      gl.uniform1f(cl.uPpInvScale, this.ppInvScale);
+      gl.uniform1i(cl.uPpU8, this.ppMode === "u8" ? 1 : 0);
       for (const [dx, dy, finalClose] of steps) {
         const dst = 1 - src;
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.ppFbo[dst]);
@@ -2934,6 +3042,7 @@
       gl.uniform2i(cp.uCell, cellW, cellH);
       gl.uniform2i(cp.uGrid, cols, rows);
       gl.uniform1i(cp.uBlank, this.atlas.blank);
+      gl.uniform1f(cp.uPpInvScale, this.ppInvScale);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       // ---- Pass 5: Intro dust dots ----
